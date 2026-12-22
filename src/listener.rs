@@ -1,26 +1,30 @@
 use mio::event::Source;
-use mio::net::{TcpListener, UnixListener};
+use mio::net::{TcpListener, UdpSocket, UnixListener};
 use mio::{Interest, Registry, Token};
-use std::io::{self};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 #[cfg(unix)]
 use std::path::Path;
 
-use crate::options::Options;
-use crate::socket::Socket;
+use crate::options::{Options, TcpSocketOpt};
+use crate::socket::{Socket, apply_tcp_keepalive};
 use crate::socket_addr::NetworkAddress;
 
 #[derive(Debug)]
 pub struct Listener {
     pub(crate) inner: ListenerInner,
     pub(crate) addr: NetworkAddress,
-    pub(crate) options: Arc<Options>,
 }
 
 #[derive(Debug)]
 pub enum ListenerInner {
     Tcp(TcpListener),
+    Udp {
+        socket: UdpSocket,
+        responder: Arc<std::net::UdpSocket>,
+    },
     #[cfg(unix)]
     Unix(UnixListener),
 }
@@ -29,6 +33,7 @@ impl ListenerInner {
     pub fn local_addr(&self) -> io::Result<NetworkAddress> {
         match self {
             Self::Tcp(l) => l.local_addr().map(NetworkAddress::Tcp),
+            Self::Udp { socket, .. } => socket.local_addr().map(NetworkAddress::Udp),
             #[cfg(unix)]
             Self::Unix(l) => l.local_addr().and_then(NetworkAddress::try_from),
         }
@@ -42,36 +47,35 @@ impl Listener {
         match addr {
             NetworkAddress::Tcp(socket_addr) => {
                 let listener = create_mio_tcp_listener(socket_addr, &options, backlog)?;
-
                 let local_addr = listener.local_addr()?;
                 Ok(Listener {
                     inner: ListenerInner::Tcp(listener),
                     addr: NetworkAddress::Tcp(local_addr),
-                    options,
+                })
+            }
+
+            NetworkAddress::Udp(socket_addr) => {
+                let (socket, responder) = create_mio_udp_listener(socket_addr, &options)?;
+                let local_addr = socket.local_addr()?;
+                Ok(Listener {
+                    inner: ListenerInner::Udp { socket, responder },
+                    addr: NetworkAddress::Udp(local_addr),
                 })
             }
 
             #[cfg(unix)]
             NetworkAddress::Unix(path) => {
                 let listener = create_mio_unix_listener(&path, &options, backlog)?;
-
                 Ok(Listener {
                     inner: ListenerInner::Unix(listener),
                     addr: NetworkAddress::Unix(path),
-                    options,
                 })
             }
-
-            // NetworkAddress::Udp(_) => Err(Error::new(
-            //     ErrorKind::InvalidInput,
-            //     "Listener does not support UDP",
-            // )),
-            #[cfg(not(unix))]
-            NetworkAddress::Unix(_) => Err(Error::new(
-                ErrorKind::Unsupported,
-                "Unix sockets are not supported on this platform",
-            )),
         }
+    }
+
+    pub fn is_udp(&self) -> bool {
+        matches!(self.inner, ListenerInner::Udp { .. })
     }
 
     pub fn local_addr(&self) -> io::Result<NetworkAddress> {
@@ -87,15 +91,15 @@ impl Listener {
                     "tcp6"
                 }
             }
+            NetworkAddress::Udp(addr) => {
+                if addr.is_ipv4() {
+                    "udp4"
+                } else {
+                    "udp6"
+                }
+            }
             #[cfg(unix)]
             NetworkAddress::Unix(_) => "unix",
-            // NetworkAddress::Udp(addr) => {
-            //     if addr.is_ipv4() {
-            //         "udp4"
-            //     } else {
-            //         "udp6"
-            //     }
-            // }
         }
     }
 
@@ -111,11 +115,43 @@ impl Listener {
                 let net_addr = if let Some(path) = addr.as_pathname() {
                     NetworkAddress::Unix(path.to_path_buf())
                 } else {
-                    // 对于匿名 socket，我们构造一个特殊的 PathBuf 或者是 Log
                     NetworkAddress::Unix(std::path::PathBuf::from("unnamed_unix_socket"))
                 };
                 Ok((Socket::Unix(stream), net_addr))
             }
+            ListenerInner::Udp { .. } => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot accept on UDP listener",
+            )),
+        }
+    }
+
+    pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match &self.inner {
+            ListenerInner::Udp { socket, .. } => socket.recv_from(buf),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "recv_from is only supported on UDP listeners",
+            )),
+        }
+    }
+
+    pub fn udp_responder(&self, peer: SocketAddr) -> Option<Socket> {
+        match &self.inner {
+            ListenerInner::Udp { responder, .. } => Some(Socket::UdpResponder {
+                socket: responder.clone(),
+                peer,
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let NetworkAddress::Unix(ref path) = self.addr {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -129,6 +165,7 @@ impl Source for Listener {
     ) -> io::Result<()> {
         match &mut self.inner {
             ListenerInner::Tcp(l) => registry.register(l, token, interests),
+            ListenerInner::Udp { socket, .. } => registry.register(socket, token, interests),
             #[cfg(unix)]
             ListenerInner::Unix(l) => registry.register(l, token, interests),
         }
@@ -142,6 +179,7 @@ impl Source for Listener {
     ) -> io::Result<()> {
         match &mut self.inner {
             ListenerInner::Tcp(l) => registry.reregister(l, token, interests),
+            ListenerInner::Udp { socket, .. } => registry.reregister(socket, token, interests),
             #[cfg(unix)]
             ListenerInner::Unix(l) => registry.reregister(l, token, interests),
         }
@@ -150,6 +188,7 @@ impl Source for Listener {
     fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
         match &mut self.inner {
             ListenerInner::Tcp(l) => registry.deregister(l),
+            ListenerInner::Udp { socket, .. } => registry.deregister(socket),
             #[cfg(unix)]
             ListenerInner::Unix(l) => registry.deregister(l),
         }
@@ -157,7 +196,7 @@ impl Source for Listener {
 }
 
 fn create_mio_tcp_listener(
-    addr: std::net::SocketAddr,
+    addr: SocketAddr,
     options: &Options,
     backlog: i32,
 ) -> io::Result<TcpListener> {
@@ -176,27 +215,53 @@ fn create_mio_tcp_listener(
     socket.listen(backlog)?;
 
     socket.set_nonblocking(true)?;
-    if let crate::options::TcpSocketOpt::NoDelay = options.tcp_no_delay {
-        socket.set_tcp_nodelay(true)?;
-    }
+    socket.set_tcp_nodelay(matches!(options.tcp_no_delay, TcpSocketOpt::NoDelay))?;
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly"))]
-    if let Some(keepalive_time) = options.tcp_keepalive {
-        socket.set_keepalive(true)?;
-        let interval = options.tcp_keep_interval.unwrap_or(keepalive_time / 5);
-        let retries = options.tcp_keep_count.unwrap_or(5);
-
-        let mut ka_params = socket2::TcpKeepalive::new()
-            .with_time(keepalive_time)
-            .with_interval(interval);
-        ka_params = ka_params.with_retries(retries);
-        socket.set_tcp_keepalive(&ka_params)?;
-    }
+    let sock_ref = socket2::SockRef::from(&socket);
+    apply_tcp_keepalive(&sock_ref, options)?;
 
     let std_listener: std::net::TcpListener = socket.into();
     let mio_listener = TcpListener::from_std(std_listener);
 
     Ok(mio_listener)
+}
+
+fn create_mio_udp_listener(
+    addr: SocketAddr,
+    options: &Options,
+) -> io::Result<(UdpSocket, Arc<std::net::UdpSocket>)> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+
+    configure_socket(&socket, options)?;
+    if addr.ip().is_multicast() {
+        socket.set_reuse_address(true)?;
+    }
+
+    socket.bind(&addr.into())?;
+
+    match addr.ip() {
+        IpAddr::V4(v4) if v4.is_multicast() => {
+            socket.join_multicast_v4(&v4, &Ipv4Addr::UNSPECIFIED)?;
+        }
+        IpAddr::V6(v6) if v6.is_multicast() => {
+            socket.join_multicast_v6(&v6, options.multicast_interface_index)?;
+        }
+        _ => {}
+    }
+
+    socket.set_nonblocking(true)?;
+    let std_udp: std::net::UdpSocket = socket.into();
+    let responder = Arc::new(std_udp.try_clone()?);
+    let mio_udp = UdpSocket::from_std(std_udp);
+
+    Ok((mio_udp, responder))
 }
 
 #[cfg(unix)]
@@ -218,7 +283,6 @@ fn create_mio_unix_listener(
     socket.bind(&addr)?;
     socket.listen(backlog)?;
 
-    // 转换链
     socket.set_nonblocking(true)?;
     let std_listener: std::os::unix::net::UnixListener = socket.into();
     let mio_listener = UnixListener::from_std(std_listener);
@@ -226,7 +290,7 @@ fn create_mio_unix_listener(
     Ok(mio_listener)
 }
 
-fn configure_socket(socket: &socket2::Socket, options: &Options) -> io::Result<()> {
+pub(crate) fn configure_socket(socket: &socket2::Socket, options: &Options) -> io::Result<()> {
     if options.reuse_addr {
         socket.set_reuse_address(true)?;
     }

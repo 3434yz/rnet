@@ -1,5 +1,6 @@
 pub mod acceptor;
 pub mod balancer;
+pub mod client;
 pub mod codec;
 pub mod command;
 pub mod connection;
@@ -8,6 +9,7 @@ pub mod event_loop;
 pub mod gfd;
 pub mod handler;
 pub mod listener;
+pub mod logger;
 pub mod options;
 pub mod poller;
 pub mod socket;

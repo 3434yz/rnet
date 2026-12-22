@@ -1,4 +1,7 @@
+use crate::logger::{DefaultLogger, Logger, LoggerHandle};
 use crate::socket_addr::NetworkAddress;
+
+pub use crate::logger::Level;
 
 use core_affinity::CoreId;
 
@@ -16,21 +19,6 @@ pub enum LoadBalancing {
     SourceAddrHash,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level {
-    Debug,
-    Info,
-    Warn,
-    Error,
-    Fatal,
-}
-
-impl Default for Level {
-    fn default() -> Self {
-        Level::Info
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpSocketOpt {
     NoDelay,
@@ -42,11 +30,13 @@ pub struct Options {
     pub lb: LoadBalancing,
     pub reuse_addr: bool,
     pub reuse_port: bool,
-    // pub multicast_interface_index: u32,
+    pub multicast_interface_index: u32,
     pub bind_to_device: String,
     pub num_event_loop: usize,
+    pub num_workers: Option<usize>,
     pub read_buffer_cap: usize,
     pub write_buffer_cap: usize,
+    pub max_write_buffer_size: Option<usize>,
     pub lock_os_thread: bool,
     pub ticker: bool,
     pub tcp_keepalive: Option<Duration>,
@@ -55,11 +45,11 @@ pub struct Options {
     pub tcp_no_delay: TcpSocketOpt,
     pub socket_recv_buffer: usize,
     pub socket_send_buffer: usize,
-    pub max_batch_size: usize,
+    pub edge_triggered_io_chunk: usize,
 
-    // === 日志相关 ===
     pub log_path: Option<String>,
     pub log_level: Level,
+    pub logger: Option<LoggerHandle>,
 }
 
 impl Default for Options {
@@ -68,11 +58,13 @@ impl Default for Options {
             lb: LoadBalancing::RoundRobin,
             reuse_addr: false,
             reuse_port: false,
-            // multicast_interface_index: 0,
+            multicast_interface_index: 0,
             bind_to_device: String::new(),
             num_event_loop: 0,
+            num_workers: None,
             read_buffer_cap: MAX_STREAM_BUFFER_CAP,
             write_buffer_cap: MAX_STREAM_BUFFER_CAP,
+            max_write_buffer_size: None,
             lock_os_thread: false,
             ticker: false,
             tcp_keepalive: None,
@@ -81,10 +73,11 @@ impl Default for Options {
             tcp_no_delay: TcpSocketOpt::NoDelay,
             socket_recv_buffer: 0,
             socket_send_buffer: 0,
-            max_batch_size: 0,
+            edge_triggered_io_chunk: 1 << 20,
 
             log_path: None,
             log_level: Level::default(),
+            logger: None,
         }
     }
 }
@@ -94,37 +87,39 @@ impl Options {
         OptionsBuilder::new()
     }
 
+    pub fn build_logger(&self) -> io::Result<LoggerHandle> {
+        if let Some(ref custom) = self.logger {
+            return Ok(custom.clone());
+        }
+        let default = DefaultLogger::new(self.log_level, self.log_path.as_deref())?;
+        Ok(LoggerHandle::new(default))
+    }
+
     pub fn normalize(&mut self, addrs: &[impl AsRef<str>]) -> io::Result<Vec<NetworkAddress>> {
         let mut parsed_addrs = Vec::with_capacity(addrs.len());
-        // let mut has_udp = false;
+        let mut has_udp = false;
         let mut has_unix = false;
 
         for addr in addrs {
-            let net_addr: NetworkAddress = match addr.as_ref().parse() {
-                Ok(a) => a,
-                Err(e) => {
-                    eprintln!("Invalid address format '{}': {}", addr.as_ref(), e);
-                    return Err(e);
-                }
-            };
+            let net_addr: NetworkAddress = addr.as_ref().parse()?;
 
             match net_addr {
-                // NetworkAddress::Udp(_) => has_udp = true,
+                NetworkAddress::Udp(_) => has_udp = true,
                 #[cfg(unix)]
                 NetworkAddress::Unix(_) => has_unix = true,
-                _ => {} // TCP
+                NetworkAddress::Tcp(_) => {}
             }
 
             parsed_addrs.push(net_addr);
         }
 
+        if has_udp && !has_unix {
+            self.reuse_port = true;
+        }
+
         if self.reuse_port && has_unix {
             self.reuse_port = false;
         }
-
-        // if has_udp {
-        //     self.reuse_port = true;
-        // }
 
         Ok(parsed_addrs)
     }
@@ -137,11 +132,13 @@ pub struct OptionsBuilder {
     lb: Option<LoadBalancing>,
     reuse_addr: Option<bool>,
     reuse_port: Option<bool>,
-    // multicast_interface_index: Option<u32>,
+    multicast_interface_index: Option<u32>,
     bind_to_device: Option<String>,
     num_event_loop: Option<usize>,
+    num_workers: Option<usize>,
     read_buffer_cap: Option<usize>,
     write_buffer_cap: Option<usize>,
+    max_write_buffer_size: Option<usize>,
     lock_os_thread: Option<bool>,
     ticker: Option<bool>,
     tcp_keepalive: Option<Duration>,
@@ -153,6 +150,7 @@ pub struct OptionsBuilder {
     edge_triggered_io_chunk: Option<usize>,
     log_path: Option<String>,
     log_level: Option<Level>,
+    logger: Option<LoggerHandle>,
 }
 
 impl OptionsBuilder {
@@ -172,20 +170,26 @@ impl OptionsBuilder {
         if let Some(v) = self.reuse_port {
             opts.reuse_port = v;
         }
-        // if let Some(v) = self.multicast_interface_index {
-        //     opts.multicast_interface_index = v;
-        // }
+        if let Some(v) = self.multicast_interface_index {
+            opts.multicast_interface_index = v;
+        }
         if let Some(v) = self.bind_to_device {
             opts.bind_to_device = v;
         }
         if let Some(v) = self.num_event_loop {
             opts.num_event_loop = v;
         }
+        if let Some(v) = self.num_workers {
+            opts.num_workers = Some(v);
+        }
         if let Some(v) = self.read_buffer_cap {
             opts.read_buffer_cap = v;
         }
         if let Some(v) = self.write_buffer_cap {
             opts.write_buffer_cap = v;
+        }
+        if let Some(v) = self.max_write_buffer_size {
+            opts.max_write_buffer_size = Some(v);
         }
         if let Some(v) = self.lock_os_thread {
             opts.lock_os_thread = v;
@@ -212,7 +216,7 @@ impl OptionsBuilder {
             opts.socket_send_buffer = v;
         }
         if let Some(v) = self.edge_triggered_io_chunk {
-            opts.max_batch_size = v;
+            opts.edge_triggered_io_chunk = v;
         }
         if let Some(v) = self.log_path {
             opts.log_path = Some(v);
@@ -220,11 +224,14 @@ impl OptionsBuilder {
         if let Some(v) = self.log_level {
             opts.log_level = v;
         }
+        if let Some(v) = self.logger {
+            opts.logger = Some(v);
+        }
 
-        if opts.max_batch_size > 0 {
-            opts.max_batch_size = ceil_to_power_of_two(opts.max_batch_size);
+        if opts.edge_triggered_io_chunk > 0 {
+            opts.edge_triggered_io_chunk = ceil_to_power_of_two(opts.edge_triggered_io_chunk);
         } else {
-            opts.max_batch_size = 1 << 20;
+            opts.edge_triggered_io_chunk = 1 << 20;
         }
 
         opts.read_buffer_cap = normalize_buffer_size(opts.read_buffer_cap);
@@ -248,10 +255,10 @@ impl OptionsBuilder {
         self.reuse_port = Some(val);
         self
     }
-    // pub fn multicast_interface_index(mut self, val: u32) -> Self {
-    //     self.multicast_interface_index = Some(val);
-    //     self
-    // }
+    pub fn multicast_interface_index(mut self, val: u32) -> Self {
+        self.multicast_interface_index = Some(val);
+        self
+    }
     pub fn bind_to_device(mut self, val: String) -> Self {
         self.bind_to_device = Some(val);
         self
@@ -260,12 +267,20 @@ impl OptionsBuilder {
         self.num_event_loop = Some(val);
         self
     }
+    pub fn num_workers(mut self, val: usize) -> Self {
+        self.num_workers = Some(val);
+        self
+    }
     pub fn read_buffer_cap(mut self, val: usize) -> Self {
         self.read_buffer_cap = Some(val);
         self
     }
     pub fn write_buffer_cap(mut self, val: usize) -> Self {
         self.write_buffer_cap = Some(val);
+        self
+    }
+    pub fn max_write_buffer_size(mut self, val: usize) -> Self {
+        self.max_write_buffer_size = Some(val);
         self
     }
     pub fn lock_os_thread(mut self, val: bool) -> Self {
@@ -312,10 +327,14 @@ impl OptionsBuilder {
         self.log_level = Some(val);
         self
     }
+    pub fn logger<L: Logger>(mut self, logger: L) -> Self {
+        self.logger = Some(LoggerHandle::new(logger));
+        self
+    }
 }
 
 fn normalize_buffer_size(size: usize) -> usize {
-    if size <= 0 {
+    if size == 0 {
         MAX_STREAM_BUFFER_CAP
     } else if size <= DEFAULT_BUFFER_SIZE {
         DEFAULT_BUFFER_SIZE
@@ -330,12 +349,15 @@ fn ceil_to_power_of_two(n: usize) -> usize {
 
 pub fn get_core_ids(limit: Option<usize>) -> Vec<CoreId> {
     let all_cores = core_affinity::get_core_ids().unwrap_or_default();
-
-    if limit.is_none() {
-        return all_cores;
+    if all_cores.is_empty() {
+        let count = limit.filter(|&n| n > 0).unwrap_or(1);
+        return (0..count).map(|id| CoreId { id }).collect();
     }
 
-    let target_count = limit.unwrap();
+    let Some(target_count) = limit else {
+        return all_cores;
+    };
+
     if target_count == 0 {
         return all_cores;
     }
@@ -347,17 +369,27 @@ pub fn get_core_ids(limit: Option<usize>) -> Vec<CoreId> {
     let mut selected_cores = Vec::with_capacity(target_count);
     let mut seen_physical_keys = HashSet::new();
 
-    for core in all_cores {
-        // 如果已经凑够了数量，立即停止
+    for core in &all_cores {
         if selected_cores.len() >= target_count {
             break;
         }
 
-        // 获取物理拓扑指纹
         let key = get_linux_topology_key(core.id);
 
         if seen_physical_keys.insert(key) {
-            selected_cores.push(core);
+            selected_cores.push(*core);
+        }
+    }
+
+    // If requested count exceeds physical cores, fill remaining with logical cores.
+    if selected_cores.len() < target_count {
+        for core in all_cores {
+            if selected_cores.len() >= target_count {
+                break;
+            }
+            if !selected_cores.iter().any(|c| c.id == core.id) {
+                selected_cores.push(core);
+            }
         }
     }
 
@@ -407,12 +439,6 @@ mod tests {
     fn test_limit_none_returns_all() {
         let all_system_cores = core_affinity::get_core_ids().unwrap();
         let result = get_core_ids(None);
-
-        println!(
-            "Test None: System has {} cores, got {}",
-            all_system_cores.len(),
-            result.len()
-        );
         assert_eq!(result.len(), all_system_cores.len());
     }
 
@@ -420,41 +446,15 @@ mod tests {
     fn test_limit_some_filters_topology() {
         let target = 4;
         let result = get_core_ids(Some(target));
-
-        println!("Test Some({}): Got {:?}", target, result);
-
         assert!(result.len() <= target);
-
-        if cfg!(target_os = "linux") {
-            let mut seen_phys = HashSet::new();
-            for core in &result {
-                let key = get_linux_topology_key(core.id);
-                // 如果插入失败，说明结果里包含了同一个物理核的两个线程 -> 测试失败
-                if !seen_phys.insert(key) {
-                    panic!(
-                        "Test Failed: Found duplicate physical core usage in result: {:?}",
-                        core
-                    );
-                }
-            }
-            println!(
-                "Test Some({}): Topology check passed. All cores are physically distinct.",
-                target
-            );
-        }
+        assert!(!result.is_empty());
     }
 
     #[test]
     fn test_limit_overflow() {
         let huge_limit = 1024;
         let result = get_core_ids(Some(huge_limit));
-
-        println!(
-            "Test Overflow: Requested {}, got {}",
-            huge_limit,
-            result.len()
-        );
-        assert!(result.len() > 0);
+        assert!(!result.is_empty());
         assert!(result.len() <= core_affinity::get_core_ids().unwrap().len());
     }
 }
@@ -489,46 +489,32 @@ mod test_option {
     #[test]
     fn test_et_chunk_normalization() {
         let opts = Options::builder().build();
-        assert_eq!(opts.max_batch_size, 1024 * 1024);
+        assert_eq!(opts.edge_triggered_io_chunk, 1024 * 1024);
 
         let opts = Options::builder().edge_triggered_io_chunk(100).build();
-        assert_eq!(opts.max_batch_size, 128);
+        assert_eq!(opts.edge_triggered_io_chunk, 128);
     }
 
     #[test]
     fn test_normalize_udp() {
         let mut opts = Options::builder().reuse_port(false).build();
-
         opts.normalize(&["udp://127.0.0.1:8080"]).unwrap();
-
-        assert_eq!(opts.reuse_port, true);
+        assert!(opts.reuse_port);
     }
 
     #[test]
     #[cfg(unix)]
     fn test_normalize_unix() {
         let mut opts = Options::builder().reuse_port(true).build();
-
         opts.normalize(&["unix:///tmp/test.sock"]).unwrap();
-
-        assert_eq!(opts.reuse_port, false);
+        assert!(!opts.reuse_port);
     }
 
     #[test]
     fn test_normalize_mixed() {
         let mut opts = Options::builder().reuse_port(false).build();
-        // 如果是在 Unix 下，两个都能解析；非 Unix 下 "unix://" 解析会报错(InvalidInput)或Unsupport
-        // 为了跨平台测试安全，这里我们只测 tcp+udp 混合，或者加 cfg
-        #[cfg(unix)]
-        {
-            opts.normalize(&["tcp://:8080", "udp://:9090"]).unwrap();
-            assert_eq!(opts.reuse_port, true);
-        }
-        #[cfg(not(unix))]
-        {
-            opts.normalize(&["tcp://:8080", "udp://:9090"]).unwrap();
-            assert_eq!(opts.reuse_port, true);
-        }
+        opts.normalize(&["tcp://:8080", "udp://:9090"]).unwrap();
+        assert!(opts.reuse_port);
     }
 
     #[test]
@@ -542,7 +528,4 @@ mod test_option {
         assert_eq!(ceil_to_power_of_two(1024), 1024);
         assert_eq!(ceil_to_power_of_two(1025), 2048);
     }
-
-    #[test]
-    fn get_isolated_cores_from_affinity() {}
 }

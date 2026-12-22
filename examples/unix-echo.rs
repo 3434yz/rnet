@@ -24,7 +24,7 @@ impl EventHandler for UnixEchoHandler {
         Action::None
     }
 
-    fn on_close(&self, conn: &mut Connection) -> Action {
+    fn on_close(&self, conn: &mut Connection, _err: Option<std::io::Error>) -> Action {
         println!("Connection closed: {:?}", conn.peer_addr());
         Action::None
     }

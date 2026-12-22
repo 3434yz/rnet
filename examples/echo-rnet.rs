@@ -6,6 +6,11 @@ use rnet::options::Options;
 use clap::Parser;
 use std::sync::Arc;
 
+use mimalloc::MiMalloc;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
 #[derive(Parser, Debug)]
 #[command(name = "echo-rnet", version, about, long_about = None)]
 struct Args {

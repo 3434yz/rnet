@@ -1,11 +1,9 @@
-use rnet::command::Command;
 use rnet::connection::Connection;
 use rnet::engine::{EngineBuilder, EngineHandler};
 use rnet::handler::{Action, EventHandler};
 use rnet::options::Options;
 
-use rnet::worker;
-
+use std::io;
 use std::sync::Arc;
 
 use mimalloc::MiMalloc;
@@ -34,15 +32,14 @@ impl EventHandler for MyHandler {
     }
 
     fn on_traffic(&self, conn: &mut Connection) -> Action {
-        // let start_time = Instant::now();
         if let Some(datas) = conn.next_contiguous(None) {
             let datas = datas.freeze();
             let gfd = conn.gfd();
             if let Some(engine) = &self.engine {
-                let engine = engine.clone();
-                worker::submit(
+                let engine_clone = engine.clone();
+                engine.submit(
                     move || {
-                        engine.send_command(gfd, Command::AsyncWrite(gfd, datas));
+                        let _ = engine_clone.async_write(gfd, datas);
                     },
                     gfd.event_loop_index(),
                 );
@@ -51,8 +48,7 @@ impl EventHandler for MyHandler {
         Action::None
     }
 
-    fn on_close(&self, _ctx: &mut Connection) -> Action {
-        // println!("Close Connect");
+    fn on_close(&self, _ctx: &mut Connection, _err: Option<io::Error>) -> Action {
         Action::None
     }
 }

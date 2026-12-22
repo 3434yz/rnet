@@ -1,12 +1,11 @@
 use bytes::Bytes;
-use rnet::command::Command;
 use rnet::connection::Connection;
 use rnet::engine::{EngineBuilder, EngineHandler};
 use rnet::gfd::Gfd;
 use rnet::handler::{Action, EventHandler, TickContext};
 use rnet::options::Options;
-use rnet::worker;
 use std::collections::HashSet;
+use std::io;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -59,17 +58,15 @@ impl EventHandler for ChatRoomHandler {
                 let clients = self.clients.clone();
                 let engine = self.engine.clone().unwrap();
 
-                worker::submit(
+                let engine_clone = engine.clone();
+                engine.submit(
                     move || {
                         // 遍历所有分片进行广播
                         for shard in clients.iter() {
                             let guard = shard.lock().unwrap();
                             for &client_gfd in guard.iter() {
                                 if client_gfd != sender_gfd {
-                                    engine.send_command(
-                                        client_gfd,
-                                        Command::AsyncWrite(client_gfd, msg.clone()),
-                                    );
+                                    let _ = engine_clone.async_write(client_gfd, msg.clone());
                                 }
                             }
                         }
@@ -81,11 +78,10 @@ impl EventHandler for ChatRoomHandler {
         Action::None
     }
 
-    fn on_close(&self, conn: &mut Connection) -> Action {
+    fn on_close(&self, conn: &mut Connection, _err: Option<io::Error>) -> Action {
         println!("User disconnected: {:?}", conn.peer_addr());
         let idx = conn.gfd().event_loop_index();
         self.clients[idx].lock().unwrap().remove(&conn.gfd());
-        conn.close();
         Action::None
     }
 

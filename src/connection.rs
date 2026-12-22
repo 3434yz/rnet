@@ -1,16 +1,19 @@
+use crate::codec::Codec;
 use crate::command::Command;
 use crate::event_loop::EventLoopHandle;
 use crate::gfd::Gfd;
 use crate::options::Options;
 use crate::socket::Socket;
-use crate::socket_addr::NetworkAddress;
+use crate::socket_addr::{NetworkAddress, Protocol};
 
 use bytes::{Buf, Bytes, BytesMut};
 use smallvec::SmallVec;
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -41,12 +44,15 @@ pub struct Connection {
     pub(crate) local_addr: NetworkAddress,
     pub(crate) peer_addr: NetworkAddress,
     pub(crate) closed: bool,
+    pub(crate) write_enabled: bool,
     pub(crate) io_buffer: Option<BytesMut>,
     pub(crate) in_buffer: Option<BytesMut>,
     pub(crate) out_buffer: Option<VecDeque<Bytes>>,
+    pub(crate) out_buffer_len: usize,
     pub(crate) handle: Arc<EventLoopHandle>,
     pub(crate) options: Arc<Options>,
-    pub codec: Option<Box<dyn crate::codec::Codec>>,
+    pub codec: Option<Box<dyn Codec>>,
+    context: Option<Box<dyn Any + Send>>,
 }
 
 impl Connection {
@@ -64,12 +70,15 @@ impl Connection {
             local_addr,
             peer_addr,
             closed: false,
+            write_enabled: false,
             in_buffer: None,
             io_buffer: None,
             out_buffer: None,
+            out_buffer_len: 0,
             handle,
             options,
             codec: None,
+            context: None,
         }
     }
 
@@ -87,31 +96,106 @@ impl Connection {
         self.local_addr = local_addr;
         self.peer_addr = peer_addr;
         self.closed = false;
+        self.write_enabled = false;
         self.handle = handle;
-        self.options = options;
         self.codec = None;
+        self.context = None;
+        self.out_buffer_len = 0;
 
         if let Some(buf) = self.in_buffer.as_mut() {
-            buf.clear();
+            if buf.capacity() > options.read_buffer_cap {
+                self.in_buffer = None;
+            } else {
+                buf.clear();
+            }
         }
-        if let Some(buf) = self.io_buffer.as_mut() {
-            buf.clear();
-        }
+        self.io_buffer = None;
         if let Some(buf) = self.out_buffer.as_mut() {
             buf.clear();
+            if buf.capacity() > 64 {
+                self.out_buffer = None;
+            }
         }
+        self.options = options;
     }
 
+    #[inline]
     pub fn gfd(&self) -> Gfd {
         self.gfd
     }
 
+    #[inline]
     pub fn local_addr(&self) -> &NetworkAddress {
         &self.local_addr
     }
 
+    #[inline]
     pub fn peer_addr(&self) -> &NetworkAddress {
         &self.peer_addr
+    }
+
+    #[inline]
+    pub fn protocol(&self) -> Protocol {
+        self.local_addr.protocol()
+    }
+
+    #[inline]
+    pub fn is_udp(&self) -> bool {
+        self.socket.as_ref().is_some_and(Socket::is_udp)
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Total number of unread inbound bytes buffered in this connection.
+    #[inline]
+    pub fn inbound_buffered(&self) -> usize {
+        self.in_buf_len() + self.io_buf_len()
+    }
+
+    /// Total number of pending outbound bytes queued for async flushing.
+    #[inline]
+    pub fn outbound_buffered(&self) -> usize {
+        self.out_buffer_len
+    }
+
+    /// Attach arbitrary per-connection state (corresponding to gnet's `Conn.SetContext`).
+    pub fn set_context<T: Any + Send + 'static>(&mut self, ctx: T) {
+        self.context = Some(Box::new(ctx));
+    }
+
+    /// Retrieve an immutable reference to the per-connection state if it matches type `T`.
+    pub fn context<T: Any + 'static>(&self) -> Option<&T> {
+        self.context.as_deref().and_then(|c| c.downcast_ref::<T>())
+    }
+
+    /// Retrieve a mutable reference to the per-connection state if it matches type `T`.
+    pub fn context_mut<T: Any + 'static>(&mut self) -> Option<&mut T> {
+        self.context
+            .as_deref_mut()
+            .and_then(|c| c.downcast_mut::<T>())
+    }
+
+    /// Remove and return the per-connection state if it matches type `T`.
+    pub fn take_context<T: Any + 'static>(&mut self) -> Option<T> {
+        let matches = self
+            .context
+            .as_deref()
+            .is_some_and(|c| c.is::<T>());
+        if matches {
+            self.context
+                .take()
+                .and_then(|b| b.downcast::<T>().ok())
+                .map(|b| *b)
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_context(&mut self) {
+        self.context = None;
     }
 
     pub(crate) fn in_buf_len(&self) -> usize {
@@ -128,12 +212,73 @@ impl Connection {
         }
     }
 
+    pub(crate) fn has_outbound_data(&self) -> bool {
+        self.out_buffer_len > 0
+    }
+
+    pub(crate) fn push_outbound(&mut self, buf: Bytes) {
+        if buf.is_empty() {
+            return;
+        }
+        self.out_buffer_len += buf.len();
+        self.out_buffer
+            .get_or_insert_with(VecDeque::new)
+            .push_back(buf);
+    }
+
+    pub(crate) fn clear_outbound(&mut self) {
+        self.out_buffer = None;
+        self.out_buffer_len = 0;
+    }
+
+    pub(crate) fn consume_outbound(&mut self, mut written: usize) {
+        let Some(out_buffer) = self.out_buffer.as_mut() else {
+            return;
+        };
+        while written > 0 {
+            if let Some(front) = out_buffer.front_mut() {
+                if front.len() <= written {
+                    let flen = front.len();
+                    written -= flen;
+                    self.out_buffer_len = self.out_buffer_len.saturating_sub(flen);
+                    out_buffer.pop_front();
+                } else {
+                    front.advance(written);
+                    self.out_buffer_len = self.out_buffer_len.saturating_sub(written);
+                    written = 0;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn check_outbound_limit(&self, incoming_len: usize) -> io::Result<()> {
+        if let Some(limit) = self.options.max_write_buffer_size {
+            if self.out_buffer_len.saturating_add(incoming_len) > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "outbound buffer limit exceeded ({} + {} > {})",
+                        self.out_buffer_len, incoming_len, limit
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn next_contiguous(&mut self, n: Option<usize>) -> Option<BytesMut> {
         let in_buffer_len = self.in_buf_len();
         let io_buffer_len = self.io_buf_len();
         let total_len = in_buffer_len + io_buffer_len;
 
+        if total_len == 0 {
+            return None;
+        }
+
         let actual_len = match n {
+            Some(0) => return None,
             Some(n) if n > total_len => return None,
             Some(n) => n,
             None => total_len,
@@ -154,24 +299,18 @@ impl Connection {
 
         if remaining <= in_buffer_len {
             let data = in_buf_mut.split_to(actual_len);
+            if in_buf_mut.is_empty() {
+                self.in_buffer = None;
+            }
             return Some(data);
         }
-
-        /*
-            到这里代表获取in_buffer+io_buffer的数据
-            ByestMut 在余量不足时可能原地扩容，所以
-            这里选择直接把io_buffer中的数据拷贝到
-            in_buffer中，发生拷贝的数据量在理想情况下
-            只有 actual_len - in_buffer_len 。同时
-            io_buffer在下一轮eventloop可以复用。
-        */
 
         let io_buffer_mut = self.io_buffer.as_mut().unwrap();
         let copy_by_io = remaining - in_buffer_len;
         let mut in_buffer = self.in_buffer.take().unwrap();
         in_buffer.extend_from_slice(&io_buffer_mut[..copy_by_io]);
         io_buffer_mut.advance(copy_by_io);
-        return Some(in_buffer);
+        Some(in_buffer)
     }
 
     pub fn next_vectored(&mut self, n: Option<usize>) -> Option<SmallVec<[BytesMut; 2]>> {
@@ -179,8 +318,13 @@ impl Connection {
         let io_buffer_len = self.io_buf_len();
         let total_len = in_buffer_len + io_buffer_len;
 
+        if total_len == 0 {
+            return None;
+        }
+
         let actual_len = match n {
-            Some(n) if n > total_len || n <= 0 => return None,
+            Some(0) => return None,
+            Some(n) if n > total_len => return None,
             Some(n) => n,
             None => total_len,
         };
@@ -215,34 +359,39 @@ impl Connection {
         let io_buffer_len = self.io_buf_len();
         let total_len = in_buffer_len + io_buffer_len;
 
+        if total_len == 0 {
+            return None;
+        }
+
         let actual_len = match n {
+            Some(0) => return None,
             Some(n) if n > total_len => return None,
             Some(n) => n,
             None => total_len,
         };
 
         if in_buffer_len == 0 {
-            if let Some(io_buffer_mut) = self.io_buffer.as_ref() {
-                return Some(PeekData::Raw(&io_buffer_mut[..actual_len]));
+            if let Some(io_buffer_ref) = self.io_buffer.as_ref() {
+                return Some(PeekData::Raw(&io_buffer_ref[..actual_len]));
             }
             return None;
         }
 
         let remaining = actual_len;
-        let Some(in_buf_mut) = self.in_buffer.as_ref() else {
+        let Some(in_buf_ref) = self.in_buffer.as_ref() else {
             return None;
         };
 
         if remaining <= in_buffer_len {
-            return Some(PeekData::Raw(&in_buf_mut[..actual_len]));
+            return Some(PeekData::Raw(&in_buf_ref[..actual_len]));
         }
 
         let copy_by_io = remaining - in_buffer_len;
-        let io_buffer_mut = self.io_buffer.as_ref().unwrap();
+        let io_buffer_ref = self.io_buffer.as_ref().unwrap();
         let mut data = BytesMut::with_capacity(actual_len);
-        data.extend_from_slice(in_buf_mut);
-        data.extend_from_slice(&io_buffer_mut[..copy_by_io]);
-        return Some(PeekData::BytesMut(data));
+        data.extend_from_slice(in_buf_ref);
+        data.extend_from_slice(&io_buffer_ref[..copy_by_io]);
+        Some(PeekData::BytesMut(data))
     }
 
     pub fn discard(&mut self, n: Option<usize>) -> Option<usize> {
@@ -250,7 +399,12 @@ impl Connection {
         let io_buffer_len = self.io_buf_len();
         let total_len = in_buffer_len + io_buffer_len;
 
+        if total_len == 0 {
+            return None;
+        }
+
         let actual_len = match n {
+            Some(0) => return Some(0),
             Some(n) if n > total_len => return None,
             Some(n) => n,
             None => total_len,
@@ -282,134 +436,239 @@ impl Connection {
         Some(actual_len)
     }
 
-    pub fn set_codec<C: crate::codec::Codec + 'static>(&mut self, codec: C) {
+    pub fn set_codec<C: Codec + 'static>(&mut self, codec: C) {
         self.codec = Some(Box::new(codec));
     }
 
-    pub fn next_message(&mut self) -> std::io::Result<Option<Box<dyn std::any::Any + Send>>> {
-        if let Some(codec) = self.codec.as_mut() {
-            if let Some(in_buffer) = self.in_buffer.as_mut() {
-                return codec.decode(in_buffer);
-            }
-        }
-        Ok(None)
-    }
+    /// Decode the next framed message from the combined inbound buffers (`in_buffer` + `io_buffer`).
+    pub fn next_message(&mut self) -> io::Result<Option<Box<dyn Any + Send>>> {
+        let Some(mut codec) = self.codec.take() else {
+            return Ok(None);
+        };
 
-    pub fn send<T: 'static + Send>(&mut self, msg: T) -> std::io::Result<()> {
-        if let Some(codec) = self.codec.as_mut() {
-            let mut buf = BytesMut::new();
-            codec.encode(Box::new(msg), &mut buf)?;
-            let bytes = buf.freeze();
-            self.write_bytes(bytes)?;
-            Ok(())
+        let result = if let Some(in_buf) = self.in_buffer.as_mut() {
+            if let Some(mut io_buf) = self.io_buffer.take() {
+                if !io_buf.is_empty() {
+                    in_buf.extend_from_slice(&io_buf);
+                    io_buf.clear();
+                }
+            }
+            let res = codec.decode(in_buf);
+            if in_buf.is_empty() {
+                self.in_buffer = None;
+            }
+            res
+        } else if let Some(io_buf) = self.io_buffer.as_mut() {
+            if io_buf.is_empty() {
+                Ok(None)
+            } else {
+                codec.decode(io_buf)
+            }
         } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "No codec set",
-            ))
+            Ok(None)
+        };
+
+        self.codec = Some(codec);
+        result
+    }
+
+    /// Convenience helper that decodes the next message and downcasts it to `T`.
+    pub fn next_message_as<T: 'static>(&mut self) -> io::Result<Option<T>> {
+        match self.next_message()? {
+            Some(boxed) => match boxed.downcast::<T>() {
+                Ok(v) => Ok(Some(*v)),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decoded message type mismatch",
+                )),
+            },
+            None => Ok(None),
         }
     }
 
-    pub fn write_bytes(&mut self, buf: Bytes) -> std::io::Result<usize> {
+    pub fn send<T: 'static + Send>(&mut self, msg: T) -> io::Result<()> {
+        let Some(mut codec) = self.codec.take() else {
+            return Err(io::Error::new(io::ErrorKind::Other, "No codec set"));
+        };
+        let mut buf = BytesMut::new();
+        let encode_res = codec.encode(Box::new(msg), &mut buf);
+        self.codec = Some(codec);
+        encode_res?;
+        let bytes = buf.freeze();
+        self.write_bytes(bytes)?;
+        Ok(())
+    }
+
+    /// Send a UDP datagram to an explicit destination address.
+    pub fn send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        let socket = self
+            .socket
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "socket closed"))?;
+        socket.send_to(buf, addr)
+    }
+
+    /// Enable or disable `TCP_NODELAY` on this connection (no-op for non-TCP sockets).
+    pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        let socket = self
+            .socket
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "socket closed"))?;
+        socket.set_nodelay(nodelay)
+    }
+
+    pub fn write_bytes(&mut self, buf: Bytes) -> io::Result<usize> {
         let len = buf.len();
-        if let Some(out_buffer) = &mut self.out_buffer {
-            if !out_buffer.is_empty() {
-                out_buffer.push_back(buf);
-                return Ok(len);
-            }
+        if len == 0 {
+            return Ok(0);
         }
 
-        match self.socket.as_mut().unwrap().write(&buf) {
+        if matches!(self.socket, Some(Socket::UdpResponder { .. })) {
+            return self.socket.as_mut().unwrap().write(&buf);
+        }
+
+        if self.has_outbound_data() {
+            self.check_outbound_limit(len)?;
+            self.push_outbound(buf);
+            return Ok(len);
+        }
+
+        let Some(socket) = self.socket.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "connection closed",
+            ));
+        };
+
+        match socket.write(&buf) {
             Ok(n) => {
                 if n < len {
                     let remaining = buf.slice(n..);
-                    self.out_buffer
-                        .get_or_insert_with(VecDeque::new)
-                        .push_back(remaining);
+                    self.check_outbound_limit(remaining.len())?;
+                    self.push_outbound(remaining);
                 }
                 Ok(len)
             }
             Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::Interrupted =>
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::Interrupted =>
             {
-                self.out_buffer
-                    .get_or_insert_with(VecDeque::new)
-                    .push_back(buf);
+                self.check_outbound_limit(len)?;
+                self.push_outbound(buf);
                 Ok(len)
             }
             Err(e) => Err(e),
         }
     }
 
-    pub fn write_vectored_bytes(&mut self, bufs: &[Bytes]) -> std::io::Result<usize> {
+    pub fn write_vectored_bytes(&mut self, bufs: &[Bytes]) -> io::Result<usize> {
         let total_len: usize = bufs.iter().map(|b| b.len()).sum();
         if total_len == 0 {
             return Ok(0);
         }
 
-        if let Some(out_buffer) = &mut self.out_buffer {
-            if !out_buffer.is_empty() {
-                out_buffer.extend(bufs.iter().cloned());
-                return Ok(total_len);
+        if matches!(self.socket, Some(Socket::UdpResponder { .. })) {
+            return IO_SLICES.with(|cells| {
+                let mut io_slices = cells.borrow_mut();
+                io_slices.clear();
+                for buf in bufs {
+                    let slice = io::IoSlice::new(buf);
+                    let static_slice = unsafe {
+                        std::mem::transmute::<io::IoSlice<'_>, io::IoSlice<'static>>(slice)
+                    };
+                    io_slices.push(static_slice);
+                }
+                let res = self.socket.as_mut().unwrap().write_vectored(&io_slices);
+                io_slices.clear();
+                res
+            });
+        }
+
+        if self.has_outbound_data() {
+            self.check_outbound_limit(total_len)?;
+            for buf in bufs {
+                self.push_outbound(buf.clone());
             }
+            return Ok(total_len);
+        }
+
+        if self.socket.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "connection closed",
+            ));
         }
 
         let res = IO_SLICES.with(|cells| {
             let mut io_slices = cells.borrow_mut();
             io_slices.clear();
             for buf in bufs {
-                let slice = std::io::IoSlice::new(buf);
+                let slice = io::IoSlice::new(buf);
                 let static_slice = unsafe {
-                    std::mem::transmute::<std::io::IoSlice<'_>, std::io::IoSlice<'static>>(slice)
+                    std::mem::transmute::<io::IoSlice<'_>, io::IoSlice<'static>>(slice)
                 };
                 io_slices.push(static_slice);
             }
-            self.socket.as_mut().unwrap().write_vectored(&io_slices)
+            let r = self.socket.as_mut().unwrap().write_vectored(&io_slices);
+            io_slices.clear();
+            r
         });
 
         match res {
             Ok(n) => {
                 if n < total_len {
+                    let remaining_total = total_len - n;
+                    self.check_outbound_limit(remaining_total)?;
                     let mut written = n;
-                    let out_buffer = self.out_buffer.get_or_insert_with(VecDeque::new);
                     for buf in bufs {
                         let len = buf.len();
                         if written >= len {
                             written -= len;
+                        } else if written > 0 {
+                            self.push_outbound(buf.slice(written..));
+                            written = 0;
                         } else {
-                            if written > 0 {
-                                out_buffer.push_back(buf.slice(written..));
-                                written = 0;
-                            } else {
-                                out_buffer.push_back(buf.clone());
-                            }
+                            self.push_outbound(buf.clone());
                         }
                     }
                 }
                 Ok(total_len)
             }
             Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::Interrupted =>
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::Interrupted =>
             {
-                self.out_buffer
-                    .get_or_insert_with(VecDeque::new)
-                    .extend(bufs.iter().cloned());
+                self.check_outbound_limit(total_len)?;
+                for buf in bufs {
+                    self.push_outbound(buf.clone());
+                }
                 Ok(total_len)
             }
             Err(e) => Err(e),
         }
     }
 
+    /// Schedule an asynchronous close of this connection (safe against Gfd/slab reuse).
     pub fn close(&mut self) {
-        let cmd = Command::Close(self.gfd.slab_index());
+        if self.closed {
+            return;
+        }
+        let cmd = Command::Close(self.gfd);
+        let _ = self.handle.trigger(cmd.priority(), cmd);
+    }
+
+    /// Wake this connection on its owning EventLoop, triggering `EventHandler::on_traffic`.
+    pub fn wake(&self) {
+        if self.closed {
+            return;
+        }
+        let cmd = Command::Wake(self.gfd);
         let _ = self.handle.trigger(cmd.priority(), cmd);
     }
 }
 
 impl Read for Connection {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut total_read = 0;
 
         if let Some(in_buf) = self.in_buffer.as_mut() {
@@ -443,93 +702,90 @@ impl Read for Connection {
 }
 
 impl Write for Connection {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(out_buffer) = &mut self.out_buffer {
-            if !out_buffer.is_empty() {
-                out_buffer.push_back(Bytes::copy_from_slice(buf));
-                return Ok(buf.len());
-            }
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
         }
 
-        match self.socket.as_mut().unwrap().write(buf) {
+        if matches!(self.socket, Some(Socket::UdpResponder { .. })) {
+            return self.socket.as_mut().unwrap().write(buf);
+        }
+
+        if self.has_outbound_data() {
+            self.check_outbound_limit(buf.len())?;
+            self.push_outbound(Bytes::copy_from_slice(buf));
+            return Ok(buf.len());
+        }
+
+        let Some(socket) = self.socket.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "connection closed",
+            ));
+        };
+
+        match socket.write(buf) {
             Ok(n) => {
                 if n < buf.len() {
                     let remaining = Bytes::copy_from_slice(&buf[n..]);
-                    self.out_buffer
-                        .get_or_insert_with(VecDeque::new)
-                        .push_back(remaining);
+                    self.check_outbound_limit(remaining.len())?;
+                    self.push_outbound(remaining);
                 }
                 Ok(buf.len())
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                let bytes = Bytes::copy_from_slice(buf);
-                self.out_buffer
-                    .get_or_insert_with(VecDeque::new)
-                    .push_back(bytes);
-                Ok(buf.len())
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                let bytes = Bytes::copy_from_slice(buf);
-                self.out_buffer
-                    .get_or_insert_with(VecDeque::new)
-                    .push_back(bytes);
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                self.check_outbound_limit(buf.len())?;
+                self.push_outbound(Bytes::copy_from_slice(buf));
                 Ok(buf.len())
             }
             Err(e) => Err(e),
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        let out_buffer = match &mut self.out_buffer {
-            Some(buf) => buf,
-            None => return self.socket.as_mut().unwrap().flush(),
-        };
+    fn flush(&mut self) -> io::Result<()> {
+        if self.socket.is_none() {
+            return Ok(());
+        }
 
-        let socket = self.socket.as_mut().unwrap();
+        if !self.has_outbound_data() {
+            return self.socket.as_mut().unwrap().flush();
+        }
+
         IO_SLICES.with(|cells| {
             let mut io_slices = cells.borrow_mut();
-            while !out_buffer.is_empty() {
+            while self.has_outbound_data() {
                 io_slices.clear();
-                for buf in out_buffer.iter().take(IO_MAX) {
-                    let slice = std::io::IoSlice::new(buf);
-                    let static_slice = unsafe {
-                        std::mem::transmute::<std::io::IoSlice<'_>, std::io::IoSlice<'static>>(
-                            slice,
-                        )
-                    };
-                    io_slices.push(static_slice);
+                {
+                    let out_buffer = self.out_buffer.as_ref().unwrap();
+                    for buf in out_buffer.iter().take(IO_MAX) {
+                        let slice = io::IoSlice::new(buf);
+                        let static_slice = unsafe {
+                            std::mem::transmute::<io::IoSlice<'_>, io::IoSlice<'static>>(slice)
+                        };
+                        io_slices.push(static_slice);
+                    }
                 }
 
-                let res = socket.write_vectored(&io_slices);
+                let res = self.socket.as_mut().unwrap().write_vectored(&io_slices);
                 io_slices.clear();
 
                 match res {
                     Ok(0) => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WriteZero,
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
                             "connection closed",
                         ));
                     }
                     Ok(n) => {
-                        let mut written = n;
-                        while written > 0 {
-                            if let Some(front) = out_buffer.front_mut() {
-                                if front.len() <= written {
-                                    written -= front.len();
-                                    out_buffer.pop_front();
-                                } else {
-                                    front.advance(written);
-                                    written = 0;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
+                        self.consume_outbound(n);
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
                             "flush would block",
                         ));
                     }
@@ -541,32 +797,42 @@ impl Write for Connection {
         self.socket.as_mut().unwrap().flush()
     }
 
-    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
         let total_len: usize = bufs.iter().map(|b| b.len()).sum();
         if total_len == 0 {
             return Ok(0);
         }
 
-        if let Some(out_buffer) = &mut self.out_buffer {
-            if !out_buffer.is_empty() {
-                for buf in bufs {
-                    out_buffer.push_back(Bytes::copy_from_slice(buf));
-                }
-                return Ok(total_len);
-            }
+        if matches!(self.socket, Some(Socket::UdpResponder { .. })) {
+            return self.socket.as_mut().unwrap().write_vectored(bufs);
         }
 
-        match self.socket.as_mut().unwrap().write_vectored(bufs) {
+        if self.has_outbound_data() {
+            self.check_outbound_limit(total_len)?;
+            for buf in bufs {
+                self.push_outbound(Bytes::copy_from_slice(buf));
+            }
+            return Ok(total_len);
+        }
+
+        let Some(socket) = self.socket.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "connection closed",
+            ));
+        };
+
+        match socket.write_vectored(bufs) {
             Ok(n) => {
                 if n < total_len {
+                    self.check_outbound_limit(total_len - n)?;
                     let mut written = n;
-                    let out_buffer = self.out_buffer.get_or_insert_with(VecDeque::new);
                     for buf in bufs {
                         let len = buf.len();
                         if written >= len {
                             written -= len;
                         } else {
-                            out_buffer.push_back(Bytes::copy_from_slice(&buf[written..]));
+                            self.push_outbound(Bytes::copy_from_slice(&buf[written..]));
                             written = 0;
                         }
                     }
@@ -574,12 +840,12 @@ impl Write for Connection {
                 Ok(total_len)
             }
             Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::Interrupted =>
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::Interrupted =>
             {
-                let out_buffer = self.out_buffer.get_or_insert_with(VecDeque::new);
+                self.check_outbound_limit(total_len)?;
                 for buf in bufs {
-                    out_buffer.push_back(Bytes::copy_from_slice(buf));
+                    self.push_outbound(Bytes::copy_from_slice(buf));
                 }
                 Ok(total_len)
             }

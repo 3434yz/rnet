@@ -1,7 +1,9 @@
+use crate::balancer::Balancer;
 use crate::command::Command;
 use crate::event_loop::EventLoopHandle;
 use crate::listener::Listener;
-use crate::{balancer::Balancer, poller::Waker};
+use crate::logger::LoggerHandle;
+use crate::poller::Waker;
 
 use mio::{Events, Interest, Poll};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +29,7 @@ pub(crate) struct Acceptor {
     workers: Vec<Arc<EventLoopHandle>>,
     balancer: Balancer,
     is_running: Arc<AtomicBool>,
+    logger: LoggerHandle,
 }
 
 impl Acceptor {
@@ -34,6 +37,7 @@ impl Acceptor {
         listeners: Vec<Listener>,
         workers: Vec<Arc<EventLoopHandle>>,
         balancer: Balancer,
+        logger: LoggerHandle,
     ) -> io::Result<(Self, AcceptorHandle)> {
         let poll = Poll::new()?;
         let waker = Arc::new(Waker::new(poll.registry())?);
@@ -52,6 +56,7 @@ impl Acceptor {
                 workers,
                 balancer,
                 is_running,
+                logger,
             },
             handle,
         ))
@@ -99,7 +104,8 @@ impl Acceptor {
         let local_addr = match listener.local_addr() {
             Ok(addr) => addr,
             Err(e) => {
-                eprintln!("Failed to get local addr: {}", e);
+                self.logger
+                    .error(format_args!("Failed to get local addr: {}", e));
                 return;
             }
         };
@@ -109,20 +115,22 @@ impl Acceptor {
                 Ok(res) => res,
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => {
-                    eprintln!("Accept error: {}", e);
+                    self.logger.error(format_args!("Accept error: {}", e));
                     break;
                 }
             };
 
-            let idx = self.balancer.select(&self.workers);
+            let idx = self.balancer.select(&self.workers, &peer_addr);
 
             if let Some(handle) = self.workers.get(idx) {
-                let cmd = Command::Register(socket, local_addr.clone(), peer_addr);
-                if let Err(_e) = handle.urgent_sender.send(cmd) {
-                    eprintln!("Worker {} queue full, dropping connection", idx);
+                let cmd = Command::register(socket, local_addr.clone(), peer_addr, None);
+                if handle.trigger(cmd.priority(), cmd).unwrap_or(false) {
                     continue;
                 }
-                let _ = handle.waker.wake();
+                self.logger.warn(format_args!(
+                    "Worker {} channel closed, dropping connection",
+                    idx
+                ));
             }
         }
     }

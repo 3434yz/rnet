@@ -48,7 +48,7 @@ impl Gfd {
     }
 
     pub fn validate(&self) -> bool {
-        self.fd >= 0 && self.seq > 0
+        self.fd >= 0
     }
 }
 

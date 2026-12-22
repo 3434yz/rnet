@@ -3,18 +3,18 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Protocol {
     Tcp,
-    // Udp,
+    Udp,
     #[cfg(unix)]
     Unix,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NetworkAddress {
     Tcp(SocketAddr),
-    // Udp(SocketAddr),
+    Udp(SocketAddr),
     #[cfg(unix)]
     Unix(PathBuf),
 }
@@ -23,9 +23,17 @@ impl NetworkAddress {
     pub fn protocol(&self) -> Protocol {
         match self {
             Self::Tcp(_) => Protocol::Tcp,
-            // Self::Udp(_) => Protocol::Udp,
+            Self::Udp(_) => Protocol::Udp,
             #[cfg(unix)]
             Self::Unix(_) => Protocol::Unix,
+        }
+    }
+
+    pub fn as_socket_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Tcp(addr) | Self::Udp(addr) => Some(*addr),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
         }
     }
 }
@@ -34,13 +42,50 @@ impl std::fmt::Display for NetworkAddress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Tcp(addr) => write!(f, "tcp://{}", addr),
-            // Self::Udp(addr) => write!(f, "udp://{}", addr),
+            Self::Udp(addr) => write!(f, "udp://{}", addr),
             #[cfg(unix)]
             Self::Unix(path) => {
                 write!(f, "unix://{}", path.display())
             }
         }
     }
+}
+
+fn parse_socket_addr(proto: &str, body: &str, kind: &str) -> Result<SocketAddr, Error> {
+    let is_v6_scheme = proto.ends_with('6');
+    let is_v4_scheme = proto.ends_with('4');
+
+    let addr_str = if body.starts_with(':') {
+        if is_v6_scheme {
+            format!("[::]{}", body)
+        } else {
+            format!("0.0.0.0{}", body)
+        }
+    } else {
+        body.to_string()
+    };
+
+    let addr: SocketAddr = addr_str.parse().map_err(|e| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            format!("invalid {} address: {}", kind, e),
+        )
+    })?;
+
+    if is_v4_scheme && !addr.is_ipv4() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} requires an IPv4 address", proto),
+        ));
+    }
+    if is_v6_scheme && !addr.is_ipv6() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} requires an IPv6 address", proto),
+        ));
+    }
+
+    Ok(addr)
 }
 
 impl FromStr for NetworkAddress {
@@ -59,35 +104,13 @@ impl FromStr for NetworkAddress {
 
         match proto_str {
             "tcp" | "tcp4" | "tcp6" => {
-                let addr_str = if body.starts_with(':') {
-                    format!("0.0.0.0{}", body)
-                } else {
-                    body.to_string()
-                };
-
-                let addr: SocketAddr = addr_str.parse().map_err(|e| {
-                    Error::new(
-                        ErrorKind::InvalidInput,
-                        format!("invalid tcp address: {}", e),
-                    )
-                })?;
+                let addr = parse_socket_addr(proto_str, body, "tcp")?;
                 Ok(NetworkAddress::Tcp(addr))
             }
-            // "udp" | "udp4" | "udp6" => {
-            //     let addr_str = if body.starts_with(':') {
-            //         format!("0.0.0.0{}", body)
-            //     } else {
-            //         body.to_string()
-            //     };
-            //
-            //     let addr: SocketAddr = addr_str.parse().map_err(|e| {
-            //         Error::new(
-            //             ErrorKind::InvalidInput,
-            //             format!("invalid udp address: {}", e),
-            //         )
-            //     })?;
-            //     Ok(NetworkAddress::Udp(addr))
-            // }
+            "udp" | "udp4" | "udp6" => {
+                let addr = parse_socket_addr(proto_str, body, "udp")?;
+                Ok(NetworkAddress::Udp(addr))
+            }
             #[cfg(unix)]
             "unix" => Ok(NetworkAddress::Unix(PathBuf::from(body))),
 
@@ -132,14 +155,12 @@ mod tests {
 
     #[test]
     fn test_parse_valid_tcp() {
-        // 1. 正常 TCP (v4)
         let s = "tcp://127.0.0.1:8080";
         let addr: NetworkAddress = s.parse().expect("should parse valid tcp");
         match addr {
             NetworkAddress::Tcp(sa) => {
                 assert_eq!(sa.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
                 assert_eq!(sa.port(), 8080);
-                // 验证 Display 实现是否正确
                 assert_eq!(addr.to_string(), "tcp://127.0.0.1:8080");
             }
             _ => panic!("expected Tcp variant"),
@@ -148,7 +169,7 @@ mod tests {
         let s = "tcp4://0.0.0.0:9000";
         let addr: NetworkAddress = s.parse().expect("should parse tcp4");
         if let NetworkAddress::Tcp(sa) = addr {
-            assert!(sa.ip().is_unspecified()); // 0.0.0.0
+            assert!(sa.ip().is_unspecified());
             assert_eq!(sa.port(), 9000);
         } else {
             panic!("expected Tcp variant for tcp4 scheme");
@@ -173,38 +194,55 @@ mod tests {
         } else {
             panic!("expected Tcp variant");
         }
+
+        let s = "tcp6://:8080";
+        let addr: NetworkAddress = s.parse().expect("should parse implicit ipv6 host");
+        if let NetworkAddress::Tcp(sa) = addr {
+            assert_eq!(sa.ip(), IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+            assert_eq!(sa.port(), 8080);
+        } else {
+            panic!("expected Tcp variant");
+        }
     }
 
-    // #[test]
-    // fn test_parse_valid_udp() {
-    //     // 正常 UDP
-    //     let s = "udp://127.0.0.1:9991";
-    //     let addr: NetworkAddress = s.parse().expect("should parse udp");
-    //     match addr {
-    //         NetworkAddress::Udp(sa) => {
-    //             assert_eq!(sa.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
-    //             assert_eq!(sa.port(), 9991);
-    //             assert_eq!(addr.to_string(), "udp://127.0.0.1:9991");
-    //         }
-    //         _ => panic!("expected Udp variant"),
-    //     }
-    // }
-    // #[test]
-    // fn test_parse_udp_scope_id() {
-    //     let s = "udp://[ff02::3%lo0]:9991";
-    //     if let Ok(addr) = s.parse::<NetworkAddress>() {
-    //         if let NetworkAddress::Udp(sa) = addr {
-    //             assert_eq!(sa.port(), 9991);
-    //             assert!(sa.is_ipv6());
-    //         } else {
-    //             panic!("expected Udp variant");
-    //         }
-    //     }
-    // }
+    #[test]
+    fn test_parse_valid_udp() {
+        let s = "udp://127.0.0.1:9991";
+        let addr: NetworkAddress = s.parse().expect("should parse udp");
+        match addr {
+            NetworkAddress::Udp(sa) => {
+                assert_eq!(sa.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+                assert_eq!(sa.port(), 9991);
+                assert_eq!(addr.to_string(), "udp://127.0.0.1:9991");
+                assert_eq!(addr.protocol(), Protocol::Udp);
+            }
+            _ => panic!("expected Udp variant"),
+        }
+
+        let s = "udp6://[::1]:9992";
+        let addr: NetworkAddress = s.parse().expect("should parse udp6");
+        match addr {
+            NetworkAddress::Udp(sa) => {
+                assert_eq!(sa.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+                assert_eq!(sa.port(), 9992);
+            }
+            _ => panic!("expected Udp variant"),
+        }
+
+        let s = "udp://:9993";
+        let addr: NetworkAddress = s.parse().expect("should parse implicit udp host");
+        match addr {
+            NetworkAddress::Udp(sa) => {
+                assert_eq!(sa.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+                assert_eq!(sa.port(), 9993);
+            }
+            _ => panic!("expected Udp variant"),
+        }
+    }
+
     #[test]
     #[cfg(unix)]
     fn test_parse_valid_unix() {
-        // 对应旧测试：unix path
         let s = "unix:///tmp/rnet.sock";
         let addr: NetworkAddress = s.parse().expect("should parse unix");
         match addr {
@@ -218,17 +256,14 @@ mod tests {
 
     #[test]
     fn test_parse_bad() {
-        // 1. 错误的协议
         let err = "tulip://howdy".parse::<NetworkAddress>();
         assert!(err.is_err());
         assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
 
-        // 2. 缺少分隔符
         let err = "howdy".parse::<NetworkAddress>();
         assert!(err.is_err());
         assert_eq!(err.unwrap_err().to_string(), "missing '://' separator");
 
-        // 3. 缺少地址体
         let err = "tcp://".parse::<NetworkAddress>();
         assert!(err.is_err());
         assert_eq!(err.unwrap_err().to_string(), "address body cannot be empty");
@@ -236,105 +271,23 @@ mod tests {
         let err = "unix://".parse::<NetworkAddress>();
         assert!(err.is_err());
 
-        // 4. 旧测试用例 ":foo"
-        // 同样会被判定为缺少分隔符 "://"，因为 split_once 找不到
         let err = ":foo".parse::<NetworkAddress>();
         assert!(err.is_err());
+
+        // Mismatched IP family
+        assert!("tcp4://[::1]:8080".parse::<NetworkAddress>().is_err());
+        assert!("tcp6://127.0.0.1:8080".parse::<NetworkAddress>().is_err());
+        assert!("udp4://[::1]:8080".parse::<NetworkAddress>().is_err());
+        assert!("udp6://127.0.0.1:8080".parse::<NetworkAddress>().is_err());
     }
 
     #[test]
     fn test_edge_cases() {
-        // 1. 大写协议 (Rust match 区分大小写) -> 应当报错
         let err = "TCP://127.0.0.1:80".parse::<NetworkAddress>();
         assert!(err.is_err());
 
-        // 2. 包含路径 (对于 TCP/UDP)
-        // 标准库 SocketAddr parse 不支持 "/foo"，所以这里会报错，符合预期
         let err = "tcp://127.0.0.1:8080/foo".parse::<NetworkAddress>();
         assert!(err.is_err());
-        // 错误信息应该来自 parse::<SocketAddr>
         assert!(err.unwrap_err().to_string().contains("invalid tcp address"));
     }
 }
-
-// #[cfg(test)]
-// mod tests {
-//     use super::*;
-
-// #[test]
-// fn test_parse_proto_addr_valid() {
-//     // 正常 TCP
-//     assert_eq!(
-//         parse_proto_addr("tcp://127.0.0.1:8080").unwrap(),
-//         ("tcp", "127.0.0.1:8080")
-//     );
-//     assert_eq!(
-//         parse_proto_addr("tcp4://0.0.0.0:9000").unwrap(),
-//         ("tcp4", "0.0.0.0:9000")
-//     );
-//     assert_eq!(
-//         parse_proto_addr("tcp6://[::1]:9000").unwrap(),
-//         ("tcp6", "[::1]:9000")
-//     );
-//
-//     // [新增] 允许省略 IP 的写法 (对应上一轮的修改)
-//     assert_eq!(
-//         parse_proto_addr("tcp://:8080").unwrap(),
-//         ("tcp", ":8080")
-//     );
-//
-//     // 正常 UDP
-//     assert_eq!(
-//         parse_proto_addr("udp://127.0.0.1:9991").unwrap(),
-//         ("udp", "127.0.0.1:9991")
-//     );
-//
-//     // 正常 Unix
-//     assert_eq!(
-//         parse_proto_addr("unix:///tmp/rnet.sock").unwrap(),
-//         ("unix", "/tmp/rnet.sock")
-//     );
-// }
-//
-// #[test]
-// fn parse_valid_udp_with_scope_id() {
-//     // IPv6 Link-Local 地址通常包含 %scope_id (如 %eth0)
-//     let res = parse_proto_addr("udp://[ff02::3%lo0]:9991").unwrap();
-//     assert_eq!(res, ("udp", "[ff02::3%lo0]:9991"));
-// }
-//
-// #[test]
-// fn test_parse_proto_addr_bad() {
-//     // 错误的协议
-//     let err = parse_proto_addr("tulip://howdy");
-//     assert!(err.is_err());
-//     assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
-//
-//     // 缺少分隔符
-//     let err = parse_proto_addr("howdy");
-//     assert!(err.is_err());
-//
-//     // 缺少地址体
-//     let err = parse_proto_addr("tcp://");
-//     assert!(err.is_err());
-//
-//     let err = parse_proto_addr("unix://");
-//     assert!(err.is_err());
-//
-//     // [删除] tcp://:8080 以前是错误，现在是正确，所以已从此处移除
-//
-//     // 原始测试用例 ":foo" 在没有协议头的情况下会被判定为缺少分隔符 "://"
-//     let err = parse_proto_addr(":foo");
-//     assert!(err.is_err());
-// }
-//
-// #[test]
-// fn test_parse_proto_addr_edge_cases() {
-//     // 大写协议 (Rust match 区分大小写) -> 应当报错
-//     assert!(parse_proto_addr("TCP://127.0.0.1:80").is_err());
-//
-//     // 包含路径 -> 应当报错
-//     let res = parse_proto_addr("tcp://127.0.0.1:8080/foo");
-//     assert!(res.is_err());
-// }
-// }

@@ -84,7 +84,7 @@ impl EventHandler for JsonHandler {
         Action::None
     }
 
-    fn on_close(&self, _conn: &mut Connection) -> Action {
+    fn on_close(&self, _conn: &mut Connection, _err: Option<io::Error>) -> Action {
         Action::None
     }
 }
